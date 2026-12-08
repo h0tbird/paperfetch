@@ -1,0 +1,3 @@
+# Downloaded PDFs are usually copyrighted; keep them out of the repository.
+/papers/
+/paperfetch
