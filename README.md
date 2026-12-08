@@ -48,15 +48,40 @@ To list downloads that could not be confirmed as the article:
 jq -r 'to_entries[] | select(.value.check == "title_not_found") | .value.file' papers/manifest.json
 ```
 
+### Getting the rest by hand
+
+Many pages that refuse automated requests open fine in a browser, especially the free
+copies on PubMed Central and university repositories. paperfetch can open them for you
+and then file what you save:
+
+```sh
+go run . -open                    # opens 10 pages at a time; press Enter for more, q to stop
+go run . -import ~/Downloads      # files the PDFs you saved into papers/
+```
+
+`-open` opens the pages of articles not downloaded yet, free copies first. On each page,
+save the PDF (through your library's login if the article is paywalled).
+
+`-import` reads each PDF in the folder and recognizes its article by the DOI printed on
+it or, failing that, by a clear title match. The PDF is then moved into `papers/` under
+the article's name and recorded in the manifest (`"source": "manual: <file name>"`).
+PDFs that don't clearly match an article, and copies of articles you already have, stay
+where they are. It also works for PDFs from Zotero, your library or authors' emails.
+
+Repeat both steps as needed; each run continues with the articles still missing.
+
 ### Options
 
 | Flag | Default | Description |
 |---|---|---|
-| `-email` | `$UNPAYWALL_EMAIL` | Contact email for Unpaywall (required) |
+| `-email` | `$UNPAYWALL_EMAIL` | Contact email for Unpaywall (required for downloading) |
 | `-input` | `articles.json` | Article list |
 | `-out` | `papers` | Directory for PDFs and the manifest |
 | `-workers` | `4` | Articles processed in parallel |
 | `-delay` | `1s` | Minimum time between requests to the same site |
 | `-timeout` | `2m` | Timeout for a single request |
-| `-limit` | `0` | Process at most this many articles (`0` = all); useful for a trial run |
+| `-limit` | `0` | Process (or with `-open`, open) at most this many articles (`0` = all) |
 | `-retry` | `false` | Also retry articles that earlier runs did not find |
+| `-open` | `false` | Open the pages of articles not downloaded yet in the browser |
+| `-batch` | `10` | With `-open`, number of pages opened at a time |
+| `-import` | | File the PDFs saved by hand in this folder into `-out` |

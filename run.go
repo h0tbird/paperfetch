@@ -26,6 +26,7 @@ type Config struct {
 	Timeout       time.Duration
 	Limit         int
 	Retry         bool
+	Batch         int
 	UnpaywallBase string
 	DOIBase       string
 	IDConvBase    string

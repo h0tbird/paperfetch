@@ -1,6 +1,8 @@
 // Command paperfetch downloads freely available PDFs for the articles listed
 // in a JSON file. It looks up open-access copies through Unpaywall, then
-// falls back to PDF links advertised by the article's landing page.
+// falls back to PDF links advertised by the article's landing page. For the
+// rest, -open opens the article pages in a browser and -import files the PDFs
+// saved by hand.
 package main
 
 import (
@@ -9,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -36,7 +39,36 @@ func main() {
 	flag.DurationVar(&cfg.Timeout, "timeout", 2*time.Minute, "timeout for a single HTTP request")
 	flag.IntVar(&cfg.Limit, "limit", 0, "process at most this many pending articles (0 = all)")
 	flag.BoolVar(&cfg.Retry, "retry", false, "also retry articles that earlier runs did not find")
+	open := flag.Bool("open", false, "open the pages of articles not downloaded yet in the browser, to save the PDFs by hand")
+	flag.IntVar(&cfg.Batch, "batch", 10, "with -open, number of pages opened at a time")
+	importDir := flag.String("import", "", "file the PDFs saved by hand in this folder (e.g. ~/Downloads) into -out")
 	flag.Parse()
+
+	switch {
+	case *open && *importDir != "":
+		fmt.Fprintln(os.Stderr, "paperfetch: use -open and -import in separate runs")
+		os.Exit(2)
+	case *open:
+		if err := OpenMissing(cfg, os.Stdin, os.Stdout, openBrowser); err != nil {
+			fmt.Fprintln(os.Stderr, "paperfetch:", err)
+			os.Exit(1)
+		}
+		return
+	case *importDir != "":
+		dir := *importDir
+		if rest, ok := strings.CutPrefix(dir, "~/"); ok {
+			if home, err := os.UserHomeDir(); err == nil {
+				dir = filepath.Join(home, rest)
+			}
+		}
+		summary, err := ImportPDFs(cfg, dir, os.Stdout)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "paperfetch:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("\nDone: %d imported, %d already downloaded, %d left in %s.\n", summary.Imported, summary.Duplicates, summary.Unmatched, dir)
+		return
+	}
 
 	if strings.TrimSpace(cfg.Email) == "" {
 		fmt.Fprintln(os.Stderr, "paperfetch: an email is required by Unpaywall; use -email or set UNPAYWALL_EMAIL")

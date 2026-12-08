@@ -43,18 +43,45 @@ func init() {
 // accents or case, so extraction quirks such as missing word breaks do not
 // matter.
 func checkPDF(path string, a Article) string {
+	return checkPage(pageKey(path), a)
+}
+
+// pageKey is the folded, space-free text of the first pages of a PDF, the
+// form checkPage compares against.
+func pageKey(path string) string {
 	text, _ := pdfText(path, checkPages)
-	page := strings.ReplaceAll(foldText(text), " ", "")
+	return strings.ReplaceAll(foldText(text), " ", "")
+}
+
+func checkPage(page string, a Article) string {
 	if len(page) < minCheckChars {
 		return checkUnverified
 	}
-	if doi := strings.ReplaceAll(foldText(a.DOI), " ", ""); len(doi) >= minDOIChars && strings.Contains(page, doi) {
+	if doiOnPage(page, a.DOI) {
 		return checkDOIFound
 	}
+	share, ok := titleShare(page, a.Title)
+	switch {
+	case !ok:
+		return checkUnverified
+	case share >= minTitleShare:
+		return checkTitleFound
+	default:
+		return checkTitleNotFound
+	}
+}
 
+func doiOnPage(page, doi string) bool {
+	key := strings.ReplaceAll(foldText(doi), " ", "")
+	return len(key) >= minDOIChars && strings.Contains(page, key)
+}
+
+// titleShare is the share of distinctive title words found on page; ok is
+// false when the title has no distinctive words.
+func titleShare(page, title string) (share float64, ok bool) {
 	seen := map[string]bool{}
 	hits, total := 0, 0
-	for _, w := range strings.Fields(foldText(a.Title)) {
+	for _, w := range strings.Fields(foldText(title)) {
 		if len([]rune(w)) < 4 || stopwords[w] || seen[w] {
 			continue
 		}
@@ -64,14 +91,36 @@ func checkPDF(path string, a Article) string {
 			hits++
 		}
 	}
-	switch {
-	case total == 0:
-		return checkUnverified
-	case float64(hits) >= minTitleShare*float64(total):
-		return checkTitleFound
-	default:
-		return checkTitleNotFound
+	if total == 0 {
+		return 0, false
 	}
+	return float64(hits) / float64(total), true
+}
+
+// titleRunShare is the longest run of consecutive title words found on page,
+// as a share of all title letters. It separates an article's own title from
+// titles that merely share its vocabulary.
+func titleRunShare(page, title string) float64 {
+	words := strings.Fields(foldText(title))
+	total := 0
+	for _, w := range words {
+		total += len(w)
+	}
+	if total == 0 {
+		return 0
+	}
+	best := 0
+	for i := range words {
+		run := ""
+		for _, w := range words[i:] {
+			if !strings.Contains(page, run+w) {
+				break
+			}
+			run += w
+		}
+		best = max(best, len(run))
+	}
+	return float64(best) / float64(total)
 }
 
 // foldText lowercases s, strips accents and turns everything that is not a
