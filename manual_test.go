@@ -22,11 +22,12 @@ func TestImportPDFsFilesMatchingDownloads(t *testing.T) {
 	cfg := Config{Input: writeArticles(t, dir, byDOI, byTitle, other), OutDir: filepath.Join(dir, "papers")}
 
 	files := map[string][]byte{
-		"download.pdf":      articlePDF,    // carries byDOI's DOI
-		"download (1).pdf":  articlePDF,    // the same article saved twice
-		"supplement-s1.PDF": supplementPDF, // byTitle's title, no DOI
-		"invoice.pdf":       textPDF(strings.Repeat("Invoice number 42 for hosting services, total amount due in euros. ", 12)),
-		"notes.txt":         []byte("not a PDF"),
+		"article_SuppS1.pdf": labelledSupplementPDF, // byDOI's supplement: has its DOI and title
+		"download.pdf":       articlePDF,            // carries byDOI's DOI
+		"download (1).pdf":   articlePDF,            // the same article saved twice
+		"supplement-s1.PDF":  supplementPDF,         // byTitle's title, no DOI
+		"invoice.pdf":        textPDF(strings.Repeat("Invoice number 42 for hosting services, total amount due in euros. ", 12)),
+		"notes.txt":          []byte("not a PDF"),
 	}
 	for name, data := range files {
 		if err := os.WriteFile(filepath.Join(downloads, name), data, 0o600); err != nil {
@@ -38,7 +39,7 @@ func TestImportPDFsFilesMatchingDownloads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (ImportSummary{Imported: 2, Duplicates: 1, Unmatched: 1}); summary != want {
+	if want := (ImportSummary{Imported: 2, Duplicates: 1, Unmatched: 2}); summary != want {
 		t.Fatalf("summary = %+v, want %+v", summary, want)
 	}
 
@@ -64,8 +65,9 @@ func TestImportPDFsFilesMatchingDownloads(t *testing.T) {
 	for _, e := range left {
 		names = append(names, e.Name())
 	}
-	if len(names) != 3 || !strings.Contains(strings.Join(names, ","), "invoice.pdf") || !strings.Contains(strings.Join(names, ","), "notes.txt") {
-		t.Fatalf("files left in the download folder = %v, want the duplicate, the invoice and the notes", names)
+	joined := strings.Join(names, ",")
+	if len(names) != 4 || !strings.Contains(joined, "article_SuppS1.pdf") || !strings.Contains(joined, "invoice.pdf") || !strings.Contains(joined, "notes.txt") {
+		t.Fatalf("files left in the download folder = %v, want the supplement, the duplicate, the invoice and the notes", names)
 	}
 
 	if _, err := ImportPDFs(cfg, cfg.OutDir, io.Discard); err == nil {

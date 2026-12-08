@@ -238,7 +238,13 @@ func (f *Fetcher) try(ctx context.Context, c candidate, st *attempt) (*savedPDF,
 			return fail(err.Error())
 		}
 		pdf := &savedPDF{path: path, source: c.url, check: checkPDF(path, st.article)}
-		if pdf.check != checkTitleNotFound {
+		switch pdf.check {
+		case checkSupplement:
+			os.Remove(path)
+			st.notes = append(st.notes, c.url+": PDF is supplementary material")
+			return nil, nil
+		case checkTitleNotFound:
+		default:
 			return pdf, nil
 		}
 		st.notes = append(st.notes, c.url+": PDF has neither the article's DOI nor its title")

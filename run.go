@@ -229,7 +229,7 @@ func Run(ctx context.Context, cfg Config, out io.Writer) (Summary, error) {
 				}
 				e = updated
 			}
-			if e.Check == checkTitleNotFound {
+			if e.Check == checkTitleNotFound || e.Check == checkSupplement {
 				suspect = append(suspect, e.File)
 			}
 			summary.Skipped++

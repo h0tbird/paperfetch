@@ -15,6 +15,7 @@ const (
 	checkTitleFound    = "title_found"     // most distinctive title words are on the first pages
 	checkTitleNotFound = "title_not_found" // the PDF may be another document, e.g. a supplement
 	checkUnverified    = "unverified"      // no extractable text, e.g. a scanned PDF
+	checkSupplement    = "supplement"      // supplementary material, never accepted as the article
 )
 
 const (
@@ -57,6 +58,9 @@ func checkPage(page string, a Article) string {
 	if len(page) < minCheckChars {
 		return checkUnverified
 	}
+	if isSupplement(page) {
+		return checkSupplement
+	}
 	if doiOnPage(page, a.DOI) {
 		return checkDOIFound
 	}
@@ -74,6 +78,27 @@ func checkPage(page string, a Article) string {
 func doiOnPage(page, doi string) bool {
 	key := strings.ReplaceAll(foldText(doi), " ", "")
 	return len(key) >= minDOIChars && strings.Contains(page, key)
+}
+
+// supplementMarkers head the first page of supplementary files. Those
+// often print the article's title and DOI, so without this they would pass
+// as the article. Among 377 article PDFs, none starts with one.
+var supplementMarkers = []string{
+	"supplementalmaterial", "supplementarymaterial", "supplementalfile", "supplementaryfile",
+	"supplementaldata", "supplementarydata", "supplementalinformation", "supplementaryinformation",
+	"onlinesupplement",
+}
+
+const supplementWindow = 400 // folded characters at the start of the first page
+
+func isSupplement(page string) bool {
+	head := page[:min(len(page), supplementWindow)]
+	for _, m := range supplementMarkers {
+		if strings.Contains(head, m) {
+			return true
+		}
+	}
+	return false
 }
 
 // titleShare is the share of distinctive title words found on page; ok is

@@ -160,6 +160,10 @@ func ImportPDFs(cfg Config, dir string, out io.Writer) (ImportSummary, error) {
 			unmatched = append(unmatched, de.Name()+" (no readable text)")
 			continue
 		}
+		if isSupplement(page) {
+			unmatched = append(unmatched, de.Name()+" (supplementary material, not an article)")
+			continue
+		}
 		i, check := matchPage(page, articles)
 		if i < 0 {
 			unmatched = append(unmatched, de.Name())

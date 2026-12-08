@@ -289,6 +289,7 @@ func TestCheckPDF(t *testing.T) {
 		return path
 	}
 	article, supplement, empty := write("a.pdf", articlePDF), write("s.pdf", supplementPDF), write("e.pdf", []byte(fakePDF))
+	labelled := write("l.pdf", labelledSupplementPDF)
 	// sameField shares the field's common words with the article ("children",
 	// "developmental language disorder") but is a different paper.
 	const sameField = "Narrative skills of bilingual children with developmental language disorder"
@@ -301,6 +302,7 @@ func TestCheckPDF(t *testing.T) {
 		{article, Article{Title: sameField}, checkTitleNotFound},
 		{article, Article{Title: sameField, DOI: testArticleDOI}, checkDOIFound},
 		{supplement, Article{Title: testArticleTitle}, checkTitleNotFound},
+		{labelled, Article{Title: testArticleTitle, DOI: testArticleDOI}, checkSupplement},
 		{empty, Article{Title: testArticleTitle, DOI: testArticleDOI}, checkUnverified},
 	}
 	for _, c := range cases {
@@ -328,6 +330,13 @@ var (
 	supplementPDF = textPDF(
 		"Table S1. Logistic mixed effects model for pre- and post-test scores.",
 		strings.Repeat("Random effects SD Participant Intercept Item Fixed effect b SE z p Posttest 0.73 0.20 3.56. ", 12),
+	)
+	// labelledSupplementPDF is supplementary material that prints the
+	// article's title and DOI, as journals such as JSLHR do.
+	labelledSupplementPDF = textPDF(
+		"Supplemental Material S1, Colic, Phonological Working Memory in Children with",
+		"Developmental Language Disorder, Research in Pedagogy, https://doi.org/10.5937/istrped2501039c",
+		strings.Repeat("Nonword repetition test list A trial items and scoring rules for each syllable. ", 12),
 	)
 )
 
