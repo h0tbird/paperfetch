@@ -35,6 +35,7 @@ func main() {
 	flag.DurationVar(&cfg.HostDelay, "delay", time.Second, "minimum time between requests to the same host")
 	flag.DurationVar(&cfg.Timeout, "timeout", 2*time.Minute, "timeout for a single HTTP request")
 	flag.IntVar(&cfg.Limit, "limit", 0, "process at most this many pending articles (0 = all)")
+	flag.BoolVar(&cfg.Retry, "retry", false, "also retry articles that earlier runs did not find")
 	flag.Parse()
 
 	if strings.TrimSpace(cfg.Email) == "" {
@@ -54,7 +55,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, "paperfetch:", err)
 		os.Exit(1)
 	}
-	fmt.Printf("\nDone: %d downloaded now, %d already downloaded, %d not found, %d left for a later run.\n",
-		summary.Downloaded, summary.Skipped, summary.Failed, summary.Pending)
+	fmt.Printf("\nDone: %d downloaded now, %d already downloaded, %d not found",
+		summary.Downloaded, summary.Skipped, summary.Failed+summary.NotRetried)
+	if summary.NotRetried > 0 {
+		fmt.Printf(" (%d not retried; use -retry)", summary.NotRetried)
+	}
+	fmt.Printf(", %d left for a later run.\n", summary.Pending)
 	fmt.Printf("Manifest: %s\n", manifestPath(cfg.OutDir))
 }

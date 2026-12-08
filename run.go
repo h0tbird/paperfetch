@@ -25,6 +25,7 @@ type Config struct {
 	HostDelay     time.Duration
 	Timeout       time.Duration
 	Limit         int
+	Retry         bool
 	UnpaywallBase string
 	DOIBase       string
 	IDConvBase    string
@@ -100,6 +101,8 @@ type Entry struct {
 	Status     string    `json:"status"` // "downloaded" or "not_found"
 	File       string    `json:"file,omitempty"`
 	Source     string    `json:"source,omitempty"`
+	Check      string    `json:"check,omitempty"`     // title check of the downloaded PDF
+	FreeCopy   string    `json:"free_copy,omitempty"` // free-to-read page for manual retrieval
 	Notes      []string  `json:"notes,omitempty"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }
@@ -172,10 +175,11 @@ func writeFileAtomic(path string, data []byte) error {
 
 // Summary counts the outcomes of a run.
 type Summary struct {
-	Downloaded, Skipped, Failed, Pending int
+	Downloaded, Skipped, Failed, NotRetried, Pending int
 }
 
 // Run processes every article not yet downloaded and records the results.
+// Articles not found by an earlier run are only retried when cfg.Retry is set.
 func Run(ctx context.Context, cfg Config, out io.Writer) (Summary, error) {
 	var summary Summary
 
@@ -190,6 +194,12 @@ func Run(ctx context.Context, cfg Config, out io.Writer) (Summary, error) {
 	if err := os.MkdirAll(cfg.OutDir, 0o755); err != nil {
 		return summary, err
 	}
+	// Remove downloads left unfinished by an interrupted run.
+	if leftovers, err := filepath.Glob(filepath.Join(cfg.OutDir, ".paperfetch-*.part")); err == nil {
+		for _, p := range leftovers {
+			os.Remove(p)
+		}
+	}
 	manifest, err := loadManifest(manifestPath(cfg.OutDir))
 	if err != nil {
 		return summary, err
@@ -197,19 +207,35 @@ func Run(ctx context.Context, cfg Config, out io.Writer) (Summary, error) {
 
 	seen := map[string]bool{}
 	var queue []Article
+	var suspect []string
 	for _, a := range articles {
 		id := a.ID()
 		if seen[id] {
 			continue
 		}
 		seen[id] = true
-		if fileExists(filepath.Join(cfg.OutDir, a.FileName())) {
-			if e := manifest.get(id); e == nil || e.Status != statusDownloaded {
-				if err := manifest.put(id, &Entry{Title: a.Title, DOI: a.DOI, LandingURL: landingURL(a), Status: statusDownloaded, File: a.FileName(), UpdatedAt: time.Now().UTC()}); err != nil {
+		e := manifest.get(id)
+		if path := filepath.Join(cfg.OutDir, a.FileName()); fileExists(path) {
+			// Record and title-check PDFs saved by earlier versions or by hand.
+			if e == nil || e.Status != statusDownloaded || e.Check == "" {
+				updated := &Entry{Title: a.Title, DOI: a.DOI, LandingURL: landingURL(a), Status: statusDownloaded, File: a.FileName()}
+				if e != nil && e.Status == statusDownloaded {
+					updated.Source, updated.Notes = e.Source, e.Notes
+				}
+				updated.Check, updated.UpdatedAt = checkPDF(path, a), time.Now().UTC()
+				if err := manifest.put(id, updated); err != nil {
 					return summary, err
 				}
+				e = updated
+			}
+			if e.Check == checkTitleNotFound {
+				suspect = append(suspect, e.File)
 			}
 			summary.Skipped++
+			continue
+		}
+		if e != nil && e.Status == statusNotFound && !cfg.Retry {
+			summary.NotRetried++
 			continue
 		}
 		queue = append(queue, a)
@@ -217,7 +243,17 @@ func Run(ctx context.Context, cfg Config, out io.Writer) (Summary, error) {
 	if cfg.Limit > 0 && len(queue) > cfg.Limit {
 		queue = queue[:cfg.Limit]
 	}
-	fmt.Fprintf(out, "%d articles, %d already downloaded, %d to process.\n", len(seen), summary.Skipped, len(queue))
+	fmt.Fprintf(out, "%d articles: %d already downloaded", len(seen), summary.Skipped)
+	if summary.NotRetried > 0 {
+		fmt.Fprintf(out, ", %d not found before (use -retry to try them again)", summary.NotRetried)
+	}
+	fmt.Fprintf(out, ", %d to process.\n", len(queue))
+	if len(suspect) > 0 {
+		fmt.Fprintf(out, "Warning: %d downloaded PDFs have neither the article's DOI nor its title; check them by hand:\n", len(suspect))
+		for _, f := range suspect {
+			fmt.Fprintln(out, "  "+f)
+		}
+	}
 
 	fetcher := newFetcher(cfg)
 	if err := fetcher.checkEmail(ctx, queue); err != nil {
@@ -246,11 +282,12 @@ func Run(ctx context.Context, cfg Config, out io.Writer) (Summary, error) {
 					DOI:        a.DOI,
 					LandingURL: landingURL(a),
 					Status:     statusNotFound,
+					FreeCopy:   res.FreeCopy,
 					Notes:      res.Notes,
 					UpdatedAt:  time.Now().UTC(),
 				}
 				if res.Source != "" {
-					entry.Status, entry.File, entry.Source = statusDownloaded, name, res.Source
+					entry.Status, entry.File, entry.Source, entry.Check = statusDownloaded, name, res.Source, res.Check
 				}
 				err = manifest.put(a.ID(), entry)
 
@@ -259,12 +296,16 @@ func Run(ctx context.Context, cfg Config, out io.Writer) (Summary, error) {
 				if err != nil && saveErr == nil {
 					saveErr = err
 				}
-				if entry.Status == statusDownloaded {
-					summary.Downloaded++
-					fmt.Fprintf(out, "[%d/%d] downloaded  %s\n", done, len(queue), name)
-				} else {
+				switch {
+				case entry.Status != statusDownloaded:
 					summary.Failed++
 					fmt.Fprintf(out, "[%d/%d] not found   %s\n", done, len(queue), truncate(a.Title, 90))
+				case entry.Check == checkTitleNotFound:
+					summary.Downloaded++
+					fmt.Fprintf(out, "[%d/%d] downloaded  %s (neither DOI nor title found in the PDF; check it by hand)\n", done, len(queue), name)
+				default:
+					summary.Downloaded++
+					fmt.Fprintf(out, "[%d/%d] downloaded  %s\n", done, len(queue), name)
 				}
 				mu.Unlock()
 			}
@@ -281,21 +322,24 @@ feed:
 	close(jobs)
 	wg.Wait()
 
-	summary.Pending = len(seen) - summary.Downloaded - summary.Skipped - summary.Failed
+	summary.Pending = len(seen) - summary.Downloaded - summary.Skipped - summary.Failed - summary.NotRetried
 	if ctx.Err() != nil {
 		fmt.Fprintln(out, "\nInterrupted; run the same command again to continue.")
 	}
 	return summary, saveErr
 }
 
+// landingURL is the page to open for manual retrieval: the article URL,
+// unless it is an index page that does not link to the article.
 func landingURL(a Article) string {
-	if u := strings.TrimSpace(a.URL); u != "" {
+	u := strings.TrimSpace(a.URL)
+	if u != "" && !skipURL(u) {
 		return u
 	}
 	if d := strings.TrimSpace(a.DOI); d != "" {
 		return "https://doi.org/" + d
 	}
-	return ""
+	return u
 }
 
 func fileExists(path string) bool {

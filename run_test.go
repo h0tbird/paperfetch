@@ -117,6 +117,39 @@ func TestRunDownloadsOpenAccessPDFsAndResumes(t *testing.T) {
 		io.WriteString(w, fakePDF)
 	})
 
+	// Article F: Unpaywall's PDF is a supplement; the article page has the real one.
+	mux.HandleFunc("/unpaywall/10.1/f", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"best_oa_location":{"url_for_pdf":%q,"url_for_landing_page":%q}}`, srv.URL+"/f-supplement.pdf", srv.URL+"/handle/f")
+	})
+	mux.HandleFunc("/f-supplement.pdf", func(w http.ResponseWriter, r *http.Request) {
+		w.Write(supplementPDF)
+	})
+	mux.HandleFunc("/handle/f", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, `<meta name="citation_pdf_url" content="/f-article.pdf">`)
+	})
+	mux.HandleFunc("/f-article.pdf", func(w http.ResponseWriter, r *http.Request) {
+		w.Write(articlePDF)
+	})
+
+	// Article G: the only PDF available does not contain the title.
+	mux.HandleFunc("/unpaywall/10.1/g", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"best_oa_location":{"url_for_pdf":%q}}`, srv.URL+"/g-supplement.pdf")
+	})
+	mux.HandleFunc("/g-supplement.pdf", func(w http.ResponseWriter, r *http.Request) {
+		w.Write(supplementPDF)
+	})
+
+	// Article H: free to read on a page without a PDF link; its article URL is
+	// a Scopus record, which must not be requested.
+	mux.HandleFunc("/unpaywall/10.1/h", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"best_oa_location":{"url_for_landing_page":%q}}`, srv.URL+"/read/h")
+	})
+	mux.HandleFunc("/read/h", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, `<p>Read online.</p>`)
+	})
+
 	dir := t.TempDir()
 	articles := []Article{
 		{Title: "Alpha study", Year: "2024", Authors: "Doe, Jane and Roe, Rick", DOI: "10.1/a"},
@@ -124,6 +157,9 @@ func TestRunDownloadsOpenAccessPDFsAndResumes(t *testing.T) {
 		{Title: "Gamma study", Year: "2022", Authors: "Li, Wei", DOI: "10.1/c", URL: srv.URL + "/article/c"},
 		{Title: "Delta study", Year: "2021", Authors: "Kim, Min", DOI: "10.1/d"},
 		{Title: "Epsilon study", Year: "2020", Authors: "Silva, Ana", DOI: "10.1/e"},
+		{Title: testArticleTitle, Year: "2019", Authors: "Nowak, Ewa", DOI: "10.1/f"},
+		{Title: "Grammatical gender acquisition in bilingual preschoolers", Year: "2018", Authors: "Berg, Ola", DOI: "10.1/g"},
+		{Title: "Eta study", Year: "2017", Authors: "Ruiz, Eva", DOI: "10.1/h", URL: "https://www.scopus.com/pages/publications/1"},
 	}
 	input := filepath.Join(dir, "articles.json")
 	data, _ := json.Marshal(articles)
@@ -146,7 +182,7 @@ func TestRunDownloadsOpenAccessPDFsAndResumes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (Summary{Downloaded: 4, Failed: 1}); summary != want {
+	if want := (Summary{Downloaded: 6, Failed: 2}); summary != want {
 		t.Fatalf("first run summary = %+v, want %+v", summary, want)
 	}
 
@@ -154,21 +190,27 @@ func TestRunDownloadsOpenAccessPDFsAndResumes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantSources := map[int]string{
-		0: srv.URL + "/a.pdf",
-		1: srv.URL + "/files/b.pdf",
-		3: srv.URL + "/s3/PMC123.2/PMC123.2.pdf",
-		4: srv.URL + "/bitstream/9/e/paper.pdf",
+	type want struct {
+		source, check string
+		body          []byte
 	}
-	for i, wantSource := range wantSources {
+	wants := map[int]want{
+		0: {srv.URL + "/a.pdf", checkUnverified, []byte(fakePDF)},
+		1: {srv.URL + "/files/b.pdf", checkUnverified, []byte(fakePDF)},
+		3: {srv.URL + "/s3/PMC123.2/PMC123.2.pdf", checkUnverified, []byte(fakePDF)},
+		4: {srv.URL + "/bitstream/9/e/paper.pdf", checkUnverified, []byte(fakePDF)},
+		5: {srv.URL + "/f-article.pdf", checkTitleFound, articlePDF},
+		6: {srv.URL + "/g-supplement.pdf", checkTitleNotFound, supplementPDF},
+	}
+	for i, w := range wants {
 		a := articles[i]
 		e := manifest.entries[a.ID()]
-		if e == nil || e.Status != statusDownloaded || e.Source != wantSource || e.File != a.FileName() {
-			t.Fatalf("manifest entry for %s = %+v, want download from %s", a.DOI, e, wantSource)
+		if e == nil || e.Status != statusDownloaded || e.Source != w.source || e.Check != w.check || e.File != a.FileName() {
+			t.Fatalf("manifest entry for %s = %+v, want download from %s with check %s", a.DOI, e, w.source, w.check)
 		}
 		got, err := os.ReadFile(filepath.Join(cfg.OutDir, e.File))
-		if err != nil || string(got) != fakePDF {
-			t.Fatalf("saved PDF for %s = %q, %v", a.DOI, got, err)
+		if err != nil || string(got) != string(w.body) {
+			t.Fatalf("saved PDF for %s has unexpected content (%v)", a.DOI, err)
 		}
 		if info, _ := os.Stat(filepath.Join(cfg.OutDir, e.File)); info.Mode().Perm() != 0o644 {
 			t.Fatalf("saved PDF mode = %v, want 0644", info.Mode().Perm())
@@ -180,12 +222,21 @@ func TestRunDownloadsOpenAccessPDFsAndResumes(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(cfg.OutDir, articles[2].FileName())); !os.IsNotExist(err) {
 		t.Fatalf("an HTML login page was saved as a PDF")
 	}
+	h := manifest.entries[articles[7].ID()]
+	if h == nil || h.Status != statusNotFound || h.FreeCopy != srv.URL+"/read/h" || h.LandingURL != "https://doi.org/10.1/h" {
+		t.Fatalf("manifest entry for free-to-read article = %+v, want free_copy %s and a doi.org landing URL", h, srv.URL+"/read/h")
+	}
+	for _, n := range h.Notes {
+		if strings.Contains(n, "scopus") {
+			t.Fatalf("Scopus record was requested: %q", n)
+		}
+	}
 	leftovers, _ := filepath.Glob(filepath.Join(cfg.OutDir, ".*"))
 	if len(leftovers) != 0 {
 		t.Fatalf("temporary files left behind: %v", leftovers)
 	}
 
-	// A second run skips finished downloads and only retries the missing one.
+	// A second run skips finished downloads and, without -retry, earlier misses.
 	mu.Lock()
 	clear(hits)
 	mu.Unlock()
@@ -193,20 +244,128 @@ func TestRunDownloadsOpenAccessPDFsAndResumes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (Summary{Skipped: 4, Failed: 1}); summary != want {
+	if want := (Summary{Skipped: 6, NotRetried: 2}); summary != want {
 		t.Fatalf("second run summary = %+v, want %+v", summary, want)
 	}
 	mu.Lock()
+	if len(hits) != 0 {
+		t.Fatalf("second run made requests: %v", hits)
+	}
+	clear(hits)
+	mu.Unlock()
+
+	// With -retry, only the earlier misses are tried again.
+	cfg.Retry = true
+	summary, err = Run(context.Background(), cfg, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Summary{Skipped: 6, Failed: 2}); summary != want {
+		t.Fatalf("retry run summary = %+v, want %+v", summary, want)
+	}
+	mu.Lock()
 	defer mu.Unlock()
-	retried := map[string]bool{"/unpaywall/10.1/c": true, "/article/c": true, "/files/c.pdf": true, "/doi/10.1/c": true, "/idconv/": true}
+	retried := map[string]bool{
+		"/unpaywall/10.1/c": true, "/article/c": true, "/files/c.pdf": true, "/doi/10.1/c": true,
+		"/unpaywall/10.1/h": true, "/read/h": true, "/doi/10.1/h": true, "/idconv/": true,
+	}
 	for path := range hits {
 		if !retried[path] {
-			t.Fatalf("second run requested %s for an already downloaded article", path)
+			t.Fatalf("retry run requested %s for an already downloaded article", path)
 		}
 	}
-	if hits["/unpaywall/10.1/c"] == 0 {
-		t.Fatal("second run did not retry the article that was not found")
+	if hits["/unpaywall/10.1/c"] == 0 || hits["/unpaywall/10.1/h"] == 0 {
+		t.Fatal("retry run did not retry the articles that were not found")
 	}
+}
+
+func TestCheckPDF(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, data []byte) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	article, supplement, empty := write("a.pdf", articlePDF), write("s.pdf", supplementPDF), write("e.pdf", []byte(fakePDF))
+	// sameField shares the field's common words with the article ("children",
+	// "developmental language disorder") but is a different paper.
+	const sameField = "Narrative skills of bilingual children with developmental language disorder"
+	cases := []struct {
+		path string
+		a    Article
+		want string
+	}{
+		{article, Article{Title: testArticleTitle}, checkTitleFound},
+		{article, Article{Title: sameField}, checkTitleNotFound},
+		{article, Article{Title: sameField, DOI: testArticleDOI}, checkDOIFound},
+		{supplement, Article{Title: testArticleTitle}, checkTitleNotFound},
+		{empty, Article{Title: testArticleTitle, DOI: testArticleDOI}, checkUnverified},
+	}
+	for _, c := range cases {
+		if got := checkPDF(c.path, c.a); got != c.want {
+			t.Errorf("checkPDF(%s, %+v) = %s, want %s", filepath.Base(c.path), c.a, got, c.want)
+		}
+	}
+}
+
+const (
+	testArticleTitle = "Phonological working memory in children with developmental language disorder"
+	testArticleDOI   = "10.5937/istrped2501039c"
+)
+
+var (
+	// articlePDF has the title and DOI on its first page, with the missing
+	// word breaks that real PDF text extraction often produces.
+	articlePDF = textPDF(
+		"Research in Pedagogy, Vol. 15, No. 1, 2025. DOI: 10.5937/ISTRPED2501039C",
+		"PhonologicalWorkingMemory in Children with Developmental",
+		"Language Disorder",
+		strings.Repeat("Abstract text about repetition tasks and sentence recall in school-age participants. ", 12),
+	)
+	// supplementPDF is a supplementary table that never mentions the title.
+	supplementPDF = textPDF(
+		"Table S1. Logistic mixed effects model for pre- and post-test scores.",
+		strings.Repeat("Random effects SD Participant Intercept Item Fixed effect b SE z p Posttest 0.73 0.20 3.56. ", 12),
+	)
+)
+
+// textPDF builds a minimal one-page PDF that shows lines of text.
+func textPDF(lines ...string) []byte {
+	var content strings.Builder
+	content.WriteString("BT /F1 10 Tf 40 760 Td 12 TL\n")
+	for _, line := range lines {
+		for len(line) > 0 {
+			n := min(len(line), 90)
+			chunk := strings.NewReplacer(`\`, `\\`, "(", `\(`, ")", `\)`).Replace(line[:n])
+			fmt.Fprintf(&content, "(%s) Tj T*\n", chunk)
+			line = line[n:]
+		}
+	}
+	content.WriteString("ET")
+
+	objects := []string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+		fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", content.Len(), content.String()),
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+	}
+	var b strings.Builder
+	b.WriteString("%PDF-1.4\n")
+	offsets := make([]int, len(objects))
+	for i, obj := range objects {
+		offsets[i] = b.Len()
+		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", i+1, obj)
+	}
+	xref := b.Len()
+	fmt.Fprintf(&b, "xref\n0 %d\n0000000000 65535 f \n", len(objects)+1)
+	for _, off := range offsets {
+		fmt.Fprintf(&b, "%010d 00000 n \n", off)
+	}
+	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objects)+1, xref)
+	return []byte(b.String())
 }
 
 func TestRunStopsWhenUnpaywallRejectsEmail(t *testing.T) {

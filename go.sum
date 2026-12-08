@@ -1,2 +1,6 @@
+github.com/ledongthuc/pdf v0.0.0-20261125152515-e8918f005efa h1:bxsHXJ3TFJlWYlZiXDPc7S1RGAighO2Pw3HGxKMkOF8=
+github.com/ledongthuc/pdf v0.0.0-20261125152515-e8918f005efa/go.mod h1:1fEHWurg7pvf5SG6XNE5Q8UZmOwex51Mkx3SLhrW5B4=
 golang.org/x/net v0.63.0 h1:HCoTmNh9EpD1PpK8gBNFY4gcTY4N+KQEO8ylfIKqFJ0=
 golang.org/x/net v0.63.0/go.mod h1:15JLg3IX1bLjHK264EZQEbIpTiR/KVLuo9CTRWd0pig=
+golang.org/x/text v0.44.0 h1:YItdp/mQNGnsmrgpcdA5yQ3bnRxCfo/Tj/iByGW9GGo=
+golang.org/x/text v0.44.0/go.mod h1:S4FR1waQ9LbjQTls97SyRjDaUUVkaM+cXwwuG/G+MwY=

@@ -59,8 +59,10 @@ func newFetcher(cfg Config) *Fetcher {
 
 // FetchResult describes where a PDF came from, or why none was found.
 type FetchResult struct {
-	Source string
-	Notes  []string
+	Source   string
+	Check    string   // title-check outcome for the saved PDF
+	FreeCopy string   // free-to-read page for manual retrieval when no PDF was saved
+	Notes    []string // why candidates failed
 }
 
 type candidate struct {
@@ -68,11 +70,47 @@ type candidate struct {
 	followHTML bool // look inside HTML pages for an advertised PDF link
 }
 
-// Fetch tries every known location for the article and saves the first real
-// PDF to dest. The returned error is non-nil only when ctx is cancelled.
+// attempt is the state shared by the candidates tried for one article.
+type attempt struct {
+	article  Article
+	doi      string
+	dir      string
+	tried    map[string]bool
+	fallback *savedPDF // first PDF whose title check failed, kept as a last resort
+	notes    []string
+}
+
+// savedPDF is a fully downloaded PDF waiting to be moved into place.
+type savedPDF struct {
+	path, source, check string
+}
+
+// skipHosts serve pages that never lead to a PDF for an automated client:
+// bibliographic indexes, institution-proxied databases and keyed APIs.
+var skipHosts = []string{"scopus.com", "proquest.com", "api.elsevier.com"}
+
+func skipURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	for _, h := range skipHosts {
+		if host == h || strings.HasSuffix(host, "."+h) {
+			return true
+		}
+	}
+	return false
+}
+
+// Fetch tries every known location for the article and saves the best PDF
+// found to dest: the first one whose title check passes or cannot be done,
+// otherwise the first PDF found at all. The returned error is non-nil only
+// when ctx is cancelled.
 func (f *Fetcher) Fetch(ctx context.Context, a Article, dest string) (FetchResult, error) {
 	var res FetchResult
 	var candidates []candidate
+	var freeCopies []string
 	doi := strings.TrimSpace(a.DOI)
 
 	if doi != "" {
@@ -93,6 +131,7 @@ func (f *Fetcher) Fetch(ctx context.Context, a Article, dest string) (FetchResul
 			pmcid = pmcIDFromURLs(append(pdfs, pages...))
 		}
 		if pmcid != "" {
+			freeCopies = append(freeCopies, "https://pmc.ncbi.nlm.nih.gov/articles/"+pmcid+"/")
 			u, err := f.pmcPDF(ctx, pmcid)
 			switch {
 			case ctx.Err() != nil:
@@ -112,6 +151,8 @@ func (f *Fetcher) Fetch(ctx context.Context, a Article, dest string) (FetchResul
 		for _, u := range pages {
 			candidates = append(candidates, candidate{u, true})
 		}
+		freeCopies = append(freeCopies, pdfs...)
+		freeCopies = append(freeCopies, pages...)
 	}
 	if u := strings.TrimSpace(a.URL); u != "" {
 		candidates = append(candidates, candidate{u, true})
@@ -119,80 +160,118 @@ func (f *Fetcher) Fetch(ctx context.Context, a Article, dest string) (FetchResul
 	if doi != "" {
 		candidates = append(candidates, candidate{f.doiBase + doi, true})
 	}
-	if len(candidates) == 0 {
-		res.Notes = append(res.Notes, "no DOI or URL to try")
-		return res, nil
-	}
 
-	tried := map[string]bool{}
+	st := &attempt{article: a, doi: doi, dir: filepath.Dir(dest), tried: map[string]bool{}}
+	defer func() {
+		if st.fallback != nil {
+			os.Remove(st.fallback.path)
+		}
+	}()
+	var found *savedPDF
 	for _, c := range candidates {
-		source, notes, err := f.try(ctx, c, doi, dest, tried)
-		res.Notes = append(res.Notes, notes...)
+		if skipURL(c.url) {
+			continue
+		}
+		pdf, err := f.try(ctx, c, st)
 		if err != nil {
+			res.Notes = append(res.Notes, st.notes...)
 			return res, err
 		}
-		if source != "" {
-			res.Source = source
+		if pdf != nil {
+			found = pdf
+			break
+		}
+	}
+	if found == nil && st.fallback != nil {
+		found, st.fallback = st.fallback, nil
+	}
+	res.Notes = append(res.Notes, st.notes...)
+
+	if found != nil {
+		if err := os.Rename(found.path, dest); err != nil {
+			os.Remove(found.path)
+			res.Notes = append(res.Notes, "saving PDF: "+err.Error())
+		} else {
+			res.Source, res.Check = found.source, found.check
 			return res, nil
+		}
+	}
+	if len(candidates) == 0 {
+		res.Notes = append(res.Notes, "no DOI or URL to try")
+	}
+	for _, u := range freeCopies {
+		if !skipURL(u) {
+			res.FreeCopy = u
+			break
 		}
 	}
 	return res, nil
 }
 
-// try downloads c.url. If it is a PDF it is saved; if it is an HTML page and
-// c.followHTML is set, PDF links advertised in the page are tried in turn.
-func (f *Fetcher) try(ctx context.Context, c candidate, doi, dest string, tried map[string]bool) (string, []string, error) {
-	if tried[c.url] {
-		return "", nil, nil
+// try downloads c.url. A PDF is saved to a temporary file and its title is
+// checked; an HTML page, when c.followHTML is set, has its advertised PDF
+// links tried in turn. It returns the first acceptable PDF, if any.
+func (f *Fetcher) try(ctx context.Context, c candidate, st *attempt) (*savedPDF, error) {
+	if st.tried[c.url] {
+		return nil, nil
 	}
-	tried[c.url] = true
+	st.tried[c.url] = true
+	fail := func(msg string) (*savedPDF, error) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		st.notes = append(st.notes, c.url+": "+msg)
+		return nil, nil
+	}
 
 	resp, err := f.get(ctx, c.url, "application/pdf,text/html;q=0.9,*/*;q=0.8")
 	if err != nil {
-		if ctx.Err() != nil {
-			return "", nil, ctx.Err()
-		}
-		return "", []string{c.url + ": " + err.Error()}, nil
+		return fail(err.Error())
 	}
 	defer resp.Body.Close()
 
 	body := bufio.NewReaderSize(resp.Body, 4096)
 	head, _ := body.Peek(1024)
 	if bytes.Contains(head, []byte("%PDF-")) {
-		if err := savePDF(body, dest); err != nil {
-			if ctx.Err() != nil {
-				return "", nil, ctx.Err()
-			}
-			return "", []string{c.url + ": " + err.Error()}, nil
+		path, err := savePDF(body, st.dir)
+		if err != nil {
+			return fail(err.Error())
 		}
-		return c.url, nil, nil
+		pdf := &savedPDF{path: path, source: c.url, check: checkPDF(path, st.article)}
+		if pdf.check != checkTitleNotFound {
+			return pdf, nil
+		}
+		st.notes = append(st.notes, c.url+": PDF has neither the article's DOI nor its title")
+		if st.fallback == nil {
+			st.fallback = pdf
+		} else {
+			os.Remove(path)
+		}
+		return nil, nil
 	}
 
 	contentType := resp.Header.Get("Content-Type")
 	if !c.followHTML || !strings.Contains(strings.ToLower(contentType), "html") {
-		return "", []string{fmt.Sprintf("%s: not a PDF (%s)", c.url, orUnknown(contentType))}, nil
+		return fail("not a PDF (" + orUnknown(contentType) + ")")
 	}
 	page, err := io.ReadAll(io.LimitReader(body, maxHTMLBytes))
 	if err != nil {
-		if ctx.Err() != nil {
-			return "", nil, ctx.Err()
-		}
-		return "", []string{c.url + ": " + err.Error()}, nil
+		return fail(err.Error())
 	}
-	links := pdfLinks(page, resp.Request.URL, doi)
+	links := pdfLinks(page, resp.Request.URL, st.doi)
 	if len(links) == 0 {
-		return "", []string{c.url + ": page has no advertised PDF link"}, nil
+		return fail("page has no advertised PDF link")
 	}
-
-	var notes []string
 	for _, link := range links {
-		source, more, err := f.try(ctx, candidate{link, false}, doi, dest, tried)
-		notes = append(notes, more...)
-		if err != nil || source != "" {
-			return source, notes, err
+		if skipURL(link) {
+			continue
+		}
+		pdf, err := f.try(ctx, candidate{link, false}, st)
+		if err != nil || pdf != nil {
+			return pdf, err
 		}
 	}
-	return "", notes, nil
+	return nil, nil
 }
 
 type unpaywallLocation struct {
@@ -331,29 +410,29 @@ func isArticlePDFLink(base *url.URL, href, doi string) bool {
 	return doi != "" && (strings.Contains(path, doi) || strings.Contains(path, strings.ReplaceAll(doi, "/", "_")))
 }
 
-// savePDF streams r into dest through a temporary file, so a partial
-// download never looks like a finished one.
-func savePDF(r io.Reader, dest string) error {
-	tmp, err := os.CreateTemp(filepath.Dir(dest), "."+filepath.Base(dest)+".part-*")
+// savePDF streams r into a new temporary file in dir and returns its path.
+// The caller moves it into place once it is accepted, so a partial or
+// rejected download never looks like a finished one.
+func savePDF(r io.Reader, dir string) (string, error) {
+	tmp, err := os.CreateTemp(dir, ".paperfetch-*.part")
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer os.Remove(tmp.Name())
-
 	n, err := io.Copy(tmp, io.LimitReader(r, maxPDFBytes+1))
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}
+	if err == nil && n > maxPDFBytes {
+		err = fmt.Errorf("PDF larger than %d MB", maxPDFBytes>>20)
+	}
+	if err == nil {
+		err = os.Chmod(tmp.Name(), 0o644)
+	}
 	if err != nil {
-		return err
+		os.Remove(tmp.Name())
+		return "", err
 	}
-	if n > maxPDFBytes {
-		return fmt.Errorf("PDF larger than %d MB", maxPDFBytes>>20)
-	}
-	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), dest)
+	return tmp.Name(), nil
 }
 
 // get performs a GET request, waiting for the per-host delay and retrying
