@@ -41,6 +41,8 @@ func main() {
 	flag.BoolVar(&cfg.Retry, "retry", false, "also retry articles that earlier runs did not find")
 	open := flag.Bool("open", false, "open the pages of articles not downloaded yet in the browser, to save the PDFs by hand")
 	flag.IntVar(&cfg.Batch, "batch", 10, "with -open, number of pages opened at a time")
+	flag.StringVar(&cfg.Hosts, "host", "", "with -open, only open pages on these sites, comma-separated (e.g. sciencedirect,wiley)")
+	hosts := flag.Bool("hosts", false, "list the sites of the articles not downloaded yet, with how many each has")
 	importDir := flag.String("import", "", "file the PDFs saved by hand in this folder (e.g. ~/Downloads) into -out")
 	flag.Parse()
 
@@ -48,6 +50,15 @@ func main() {
 	case *open && *importDir != "":
 		fmt.Fprintln(os.Stderr, "paperfetch: use -open and -import in separate runs")
 		os.Exit(2)
+	case cfg.Hosts != "" && !*open:
+		fmt.Fprintln(os.Stderr, "paperfetch: -host only works together with -open")
+		os.Exit(2)
+	case *hosts:
+		if err := ListHosts(cfg, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "paperfetch:", err)
+			os.Exit(1)
+		}
+		return
 	case *open:
 		if err := OpenMissing(cfg, os.Stdin, os.Stdout, openBrowser); err != nil {
 			fmt.Fprintln(os.Stderr, "paperfetch:", err)

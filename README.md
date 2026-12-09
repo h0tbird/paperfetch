@@ -62,6 +62,21 @@ go run . -import ~/Downloads      # files the PDFs you saved into papers/
 `-open` opens the pages of articles not downloaded yet, free copies first. On each page,
 save the PDF (through your library's login if the article is paywalled).
 
+To work through one publisher at a time, list the sites the missing articles are on and
+open only some of them. A site is matched as part of its name, so `sciencedirect` or
+`wiley` are enough, and several can be given separated by commas:
+
+```sh
+go run . -hosts                          # how many missing articles each site has
+go run . -open -host sciencedirect       # only pages on ScienceDirect
+go run . -open -host wiley,asha          # Wiley and ASHA
+```
+
+An article with a `doi.org` link is assigned to its publisher's site when the DOI prefix
+is a well-known one (Elsevier, Wiley, ASHA, Taylor & Francis, SAGE, Springer, Cambridge,
+...), so `-host sciencedirect` also opens Elsevier articles whose free copy is elsewhere,
+through their DOI.
+
 `-import` reads each PDF in the folder and recognizes its article by the DOI printed on
 it or, failing that, by a clear title match. The PDF is then moved into `papers/` under
 the article's name and recorded in the manifest (`"source": "manual: <file name>"`).
@@ -84,4 +99,6 @@ Repeat both steps as needed; each run continues with the articles still missing.
 | `-retry` | `false` | Also retry articles that earlier runs did not find |
 | `-open` | `false` | Open the pages of articles not downloaded yet in the browser |
 | `-batch` | `10` | With `-open`, number of pages opened at a time |
+| `-host` | | With `-open`, only open pages on these sites (comma-separated parts of a site name) |
+| `-hosts` | `false` | List the sites of the articles not downloaded yet, with how many each has |
 | `-import` | | File the PDFs saved by hand in this folder into `-out` |

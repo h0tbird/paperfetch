@@ -138,6 +138,60 @@ func TestOpenMissingOpensPagesInBatches(t *testing.T) {
 	}
 }
 
+func TestOpenMissingFiltersByHost(t *testing.T) {
+	dir := t.TempDir()
+	elsevier := Article{Title: "Elsevier with repository copy", DOI: "10.1016/j.x.1"}
+	wiley := Article{Title: "Wiley", DOI: "10.1111/y.2"}
+	other := Article{Title: "Unknown publisher", DOI: "10.9999/z.3"}
+	cfg := Config{Input: writeArticles(t, dir, elsevier, wiley, other), OutDir: filepath.Join(dir, "papers"), Batch: 10}
+	if err := os.MkdirAll(cfg.OutDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m, _ := loadManifest(manifestPath(cfg.OutDir))
+	for _, a := range []Article{elsevier, wiley, other} {
+		e := Entry{Title: a.Title, Status: statusNotFound, LandingURL: "https://doi.org/" + a.DOI, UpdatedAt: time.Now()}
+		if a == elsevier {
+			e.FreeCopy = "https://repo.example/elsevier.pdf"
+		}
+		if err := m.put(a.ID(), &e); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	run := func(hosts string) string {
+		var opened []string
+		cfg.Hosts = hosts
+		err := OpenMissing(cfg, strings.NewReader(""), io.Discard, func(u string) error { opened = append(opened, u); return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(opened, " ")
+	}
+	// The repository copy is not on ScienceDirect, so the DOI page is opened.
+	if got, want := run("sciencedirect"), "https://doi.org/10.1016/j.x.1"; got != want {
+		t.Fatalf("-host sciencedirect opened %q, want %q", got, want)
+	}
+	if got, want := run("repo.example, WILEY"), "https://repo.example/elsevier.pdf https://doi.org/10.1111/y.2"; got != want {
+		t.Fatalf("-host repo.example,WILEY opened %q, want %q", got, want)
+	}
+	if got := run("nowhere.example"); got != "" {
+		t.Fatalf("-host nowhere.example opened %q, want nothing", got)
+	}
+	if got := run(""); strings.Count(got, "http") != 3 {
+		t.Fatalf("without -host opened %q, want all three", got)
+	}
+
+	var out strings.Builder
+	if err := ListHosts(cfg, &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"1  doi.org", "1  sciencedirect.com", "1  repo.example", "-host doi.org"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("ListHosts output lacks %q:\n%s", want, out.String())
+		}
+	}
+}
+
 func writeArticles(t *testing.T, dir string, articles ...Article) string {
 	t.Helper()
 	path := filepath.Join(dir, "articles.json")

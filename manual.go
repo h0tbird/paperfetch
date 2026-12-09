@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 )
@@ -23,7 +25,11 @@ const importMargin = 0.2
 // missingArticles returns the articles that earlier runs could not
 // download, with the page to open for each. Articles with a known free copy
 // come first, since a person can usually save those right away.
-func missingArticles(articles []Article, m *Manifest, outDir string) (missing []Article, links []string) {
+//
+// With hosts, only articles with a page on one of those sites are returned,
+// and that page is the one to open. Each site is matched as a part of the
+// provider name (see provider), so "sciencedirect" or "wiley" are enough.
+func missingArticles(articles []Article, m *Manifest, outDir string, hosts []string) (missing []Article, links []string) {
 	var later []Article
 	var laterLinks []string
 	for _, a := range articles {
@@ -31,21 +37,139 @@ func missingArticles(articles []Article, m *Manifest, outDir string) (missing []
 		if e == nil || e.Status != statusNotFound || fileExists(filepath.Join(outDir, a.FileName())) {
 			continue
 		}
-		if e.FreeCopy != "" {
+		free, landing := pages(a, e)
+		if len(hosts) > 0 {
+			free, landing = matching(free, a, hosts), matching(landing, a, hosts)
+		}
+		if free != "" {
 			missing = append(missing, a)
-			links = append(links, e.FreeCopy)
-			continue
-		}
-		link := e.LandingURL
-		if link == "" {
-			link = landingURL(a)
-		}
-		if link != "" {
+			links = append(links, free)
+		} else if landing != "" {
 			later = append(later, a)
-			laterLinks = append(laterLinks, link)
+			laterLinks = append(laterLinks, landing)
 		}
 	}
 	return append(missing, later...), append(links, laterLinks...)
+}
+
+// pages returns the free copy and the article page of an article, either
+// of which may be empty.
+func pages(a Article, e *Entry) (free, landing string) {
+	landing = e.LandingURL
+	if landing == "" {
+		landing = landingURL(a)
+	}
+	return e.FreeCopy, landing
+}
+
+// matching returns link if its provider matches one of hosts, else "".
+func matching(link string, a Article, hosts []string) string {
+	p := provider(link, a.DOI)
+	for _, h := range hosts {
+		if link != "" && strings.Contains(p, h) {
+			return link
+		}
+	}
+	return ""
+}
+
+// doiProviders maps the DOI prefix of the publishers most common in the
+// article list to the site where doi.org sends the reader. The link of an
+// article is often just doi.org, which says nothing about who serves it.
+var doiProviders = map[string]string{
+	"10.1002": "onlinelibrary.wiley.com",
+	"10.1007": "link.springer.com",
+	"10.1016": "sciencedirect.com",
+	"10.1017": "cambridge.org",
+	"10.1037": "psycnet.apa.org",
+	"10.1044": "pubs.asha.org",
+	"10.1075": "benjamins.com",
+	"10.1080": "tandfonline.com",
+	"10.1093": "academic.oup.com",
+	"10.1097": "journals.lww.com",
+	"10.1111": "onlinelibrary.wiley.com",
+	"10.1177": "journals.sagepub.com",
+	"10.3109": "tandfonline.com",
+}
+
+// provider returns the site that serves link, in lower case without "www.".
+// For a doi.org link it is the publisher's site when the DOI prefix is
+// known, and "doi.org" otherwise.
+func provider(link, doi string) string {
+	u, err := url.Parse(strings.TrimSpace(link))
+	if err != nil {
+		return ""
+	}
+	host := strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
+	if host == "doi.org" || host == "dx.doi.org" {
+		d := strings.TrimPrefix(strings.TrimPrefix(u.Path, "/"), "doi:")
+		if d == "" {
+			d = doi
+		}
+		if p, ok := doiProviders[strings.ToLower(strings.SplitN(d, "/", 2)[0])]; ok {
+			return p
+		}
+	}
+	return host
+}
+
+// splitHosts parses a comma-separated list of providers.
+func splitHosts(list string) []string {
+	var hosts []string
+	for _, h := range strings.Split(list, ",") {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			hosts = append(hosts, h)
+		}
+	}
+	return hosts
+}
+
+// ListHosts prints how many articles not downloaded yet have a page on each
+// provider, to choose what to pass to -host.
+func ListHosts(cfg Config, out io.Writer) error {
+	articles, err := readArticles(cfg.Input)
+	if err != nil {
+		return err
+	}
+	m, err := loadManifest(manifestPath(cfg.OutDir))
+	if err != nil {
+		return err
+	}
+	counts := map[string]int{}
+	for _, a := range articles {
+		e := m.get(a.ID())
+		if e == nil || e.Status != statusNotFound || fileExists(filepath.Join(cfg.OutDir, a.FileName())) {
+			continue
+		}
+		free, landing := pages(a, e)
+		seen := map[string]bool{}
+		for _, link := range []string{free, landing} {
+			if p := provider(link, a.DOI); p != "" && !seen[p] {
+				seen[p] = true
+				counts[p]++
+			}
+		}
+	}
+	if len(counts) == 0 {
+		fmt.Fprintln(out, "No articles left to open: every article is downloaded or has not been tried yet.")
+		return nil
+	}
+	names := make([]string, 0, len(counts))
+	for p := range counts {
+		names = append(names, p)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		if counts[names[i]] != counts[names[j]] {
+			return counts[names[i]] > counts[names[j]]
+		}
+		return names[i] < names[j]
+	})
+	fmt.Fprintln(out, "Articles not downloaded yet, by site (an article counts for each site it has a page on):")
+	for _, p := range names {
+		fmt.Fprintf(out, "%5d  %s\n", counts[p], p)
+	}
+	fmt.Fprintln(out, "\nOpen the pages of some of them with, for example:\n  go run . -open -host "+names[0])
+	return nil
 }
 
 // OpenMissing opens the page of every article not downloaded yet in the
@@ -60,12 +184,16 @@ func OpenMissing(cfg Config, in io.Reader, out io.Writer, open func(string) erro
 	if err != nil {
 		return err
 	}
-	missing, links := missingArticles(articles, m, cfg.OutDir)
+	missing, links := missingArticles(articles, m, cfg.OutDir, splitHosts(cfg.Hosts))
 	if cfg.Limit > 0 && len(missing) > cfg.Limit {
 		missing, links = missing[:cfg.Limit], links[:cfg.Limit]
 	}
 	if len(missing) == 0 {
-		fmt.Fprintln(out, "No articles left to open: every article is downloaded or has not been tried yet.")
+		if cfg.Hosts != "" {
+			fmt.Fprintln(out, "No articles not downloaded yet have a page on those sites; -hosts lists the sites.")
+		} else {
+			fmt.Fprintln(out, "No articles left to open: every article is downloaded or has not been tried yet.")
+		}
 		return nil
 	}
 	batch := max(1, cfg.Batch)

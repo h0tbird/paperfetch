@@ -27,6 +27,7 @@ type Config struct {
 	Limit         int
 	Retry         bool
 	Batch         int
+	Hosts         string
 	UnpaywallBase string
 	DOIBase       string
 	IDConvBase    string
